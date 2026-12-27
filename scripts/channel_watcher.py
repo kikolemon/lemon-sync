@@ -41,8 +41,8 @@ def extract_links(msg) -> list[dict[str, str]]:
         add_url(getattr(ent, "url", None), "channel_post")
 
     body = " ".join(filter(None, [msg.text, msg.caption]))
-    for url in re.findall(r"https?://[^\s"'<>]+", body):
-        add_url(url, "channel_post")
+    for url in re.findall(r"https?://[^\s<>]+", body):
+        add_url(url.rstrip('"\x27.,;:)'), "channel_post")
 
     return found
 
