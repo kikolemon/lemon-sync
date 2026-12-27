@@ -77,6 +77,7 @@ async def sync_dialogs(app: Client, http: aiohttp.ClientSession):
 async def watch_targets(app: Client, http: aiohttp.ClientSession):
     data = await worker_request(http, "GET", "/api/channels/targets")
     targets = data.get("channels", [])
+    first_scan_limit = max(1, min(int(data.get("first_scan_limit") or 20), 200))
     if not targets:
         return
 
@@ -84,7 +85,7 @@ async def watch_targets(app: Client, http: aiohttp.ClientSession):
         chat_id = int(ch["chat_id"])
         last_seen = int(ch.get("last_seen_msg_id") or 0)
         newest_seen = last_seen
-        scan_limit = 500 if last_seen == 0 else max(MAX_POSTS_PER_CHANNEL, 200)
+        scan_limit = first_scan_limit if last_seen == 0 else max(MAX_POSTS_PER_CHANNEL, 200)
         seen_params = set()
         batch_items = []
 
