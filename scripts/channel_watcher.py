@@ -1,9 +1,11 @@
 import asyncio
 import os
 import re
+import time
 from typing import Any
 import aiohttp
 from hydrogram import Client
+from hydrogram.errors import FloodWait
 
 WORKER_BASE_URL = os.environ["WORKER_BASE_URL"].rstrip("/")
 WORKER_API_KEY = os.environ["WORKER_API_KEY"]
@@ -11,6 +13,7 @@ TG_API_ID = int(os.environ["TG_API_ID"])
 TG_API_HASH = os.environ["TG_API_HASH"]
 TG_STRING_SESSION = os.environ["TG_STRING_SESSION"]
 SYNC_CHANNELS = os.environ.get("SYNC_CHANNELS", "true").lower() == "true"
+CHANNEL_GAP_SEC = max(0.3, min(float(os.environ.get("CHANNEL_GAP_SEC", "1.0")), 5.0))
 
 STARTAPP_RE = re.compile(r"startapp=([A-Za-z0-9_-]{3,128})")
 
@@ -81,7 +84,8 @@ async def watch_targets(app: Client, http: aiohttp.ClientSession):
     if not targets:
         return
 
-    for ch in targets:
+    status_batch = []
+    for idx, ch in enumerate(targets):
         chat_id = int(ch["chat_id"])
         last_seen = int(ch.get("last_seen_msg_id") or 0)
         newest_seen = last_seen
@@ -90,42 +94,86 @@ async def watch_targets(app: Client, http: aiohttp.ClientSession):
         seen_params = set()
         batch_items = []
         scanned = 0
+        err_msg = ""
+        scanned_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-        async for msg in app.get_chat_history(chat_id, limit=scan_limit):
-            scanned += 1
-            if not is_first_scan and msg.id <= last_seen:
-                break
-            if msg.id > newest_seen:
-                newest_seen = msg.id
+        try:
+            if idx > 0:
+                await asyncio.sleep(CHANNEL_GAP_SEC)
 
-            post_date = msg.date.isoformat() if getattr(msg, "date", None) else ""
-            for item in extract_links(msg):
-                if item["param"] in seen_params:
-                    continue
-                seen_params.add(item["param"])
-                batch_items.append({
-                    "source_message_id": msg.id,
-                    "source_post_date": post_date,
-                    "source_param": item["param"],
-                    "source_url": item["url"],
-                    "source_origin": "watcher_auto",
-                })
+            for attempt in range(2):
+                try:
+                    batch_items.clear()
+                    seen_params.clear()
+                    scanned = 0
+                    newest_seen = last_seen
+                    async for msg in app.get_chat_history(chat_id, limit=scan_limit):
+                        scanned += 1
+                        if not is_first_scan and msg.id <= last_seen:
+                            break
+                        if msg.id > newest_seen:
+                            newest_seen = msg.id
 
-        for i in range(0, len(batch_items), 200):
-            chunk = batch_items[i:i + 200]
-            await worker_request(http, "POST", "/api/ingest/watcher-batch", {
-                "source_channel_id": str(chat_id),
-                "source_channel_name": ch.get("name", str(chat_id)),
-                "source_channel_username": ch.get("username", ""),
-                "items": chunk,
-            })
+                        post_date = msg.date.isoformat() if getattr(msg, "date", None) else ""
+                        for item in extract_links(msg):
+                            if item["param"] in seen_params:
+                                continue
+                            seen_params.add(item["param"])
+                            batch_items.append({
+                                "source_message_id": msg.id,
+                                "source_post_date": post_date,
+                                "source_param": item["param"],
+                                "source_url": item["url"],
+                                "source_origin": "watcher_auto",
+                            })
+                    break
+                except FloodWait as fw:
+                    wait_s = int(getattr(fw, "value", 10) or 10)
+                    if wait_s <= 90 and attempt == 0:
+                        print(f"[floodwait] {ch.get('name', chat_id)}: sleeping {wait_s + 2}s")
+                        await asyncio.sleep(wait_s + 2)
+                        continue
+                    err_msg = f"FloodWait {wait_s}s"
+                    newest_seen = last_seen
+                    batch_items.clear()
+                    break
 
-        if newest_seen > last_seen:
-            await worker_request(http, "POST", "/api/channels/checkpoint", {
-                "chat_id": str(chat_id),
-                "last_seen_msg_id": newest_seen,
-            })
-        print(f"[watch] {ch.get('name', chat_id)}: scanned={scanned} links={len(batch_items)} last_seen={last_seen}->{newest_seen}")
+            if not err_msg and batch_items:
+                for i in range(0, len(batch_items), 200):
+                    chunk = batch_items[i:i + 200]
+                    await worker_request(http, "POST", "/api/ingest/watcher-batch", {
+                        "source_channel_id": str(chat_id),
+                        "source_channel_name": ch.get("name", str(chat_id)),
+                        "source_channel_username": ch.get("username", ""),
+                        "items": chunk,
+                    })
+        except Exception as exc:
+            err_msg = str(exc)[:180]
+            newest_seen = last_seen
+            print(f"[warn] {ch.get('name', chat_id)} skipped: {err_msg}")
+
+        status_batch.append({
+            "chat_id": str(chat_id),
+            "last_seen_msg_id": newest_seen if newest_seen > last_seen else 0,
+            "last_scan_at": scanned_at,
+            "last_error": err_msg,
+            "last_found_count": len(batch_items),
+        })
+        print(f"[watch] {ch.get('name', chat_id)}: scanned={scanned} links={len(batch_items)} last_seen={last_seen}->{newest_seen}{' err=' + err_msg if err_msg else ''}")
+
+    if status_batch:
+        try:
+            await worker_request(http, "POST", "/api/channels/scan-status", {"results": status_batch})
+        except Exception:
+            for item in status_batch:
+                if item["last_seen_msg_id"]:
+                    try:
+                        await worker_request(http, "POST", "/api/channels/checkpoint", {
+                            "chat_id": item["chat_id"],
+                            "last_seen_msg_id": item["last_seen_msg_id"],
+                        })
+                    except Exception:
+                        pass
 
 
 async def main():
