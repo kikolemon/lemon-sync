@@ -11,7 +11,6 @@ TG_API_ID = int(os.environ["TG_API_ID"])
 TG_API_HASH = os.environ["TG_API_HASH"]
 TG_STRING_SESSION = os.environ["TG_STRING_SESSION"]
 SYNC_CHANNELS = os.environ.get("SYNC_CHANNELS", "true").lower() == "true"
-MAX_POSTS_PER_CHANNEL = int(os.environ.get("MAX_POSTS_PER_CHANNEL", "30"))
 
 STARTAPP_RE = re.compile(r"startapp=([A-Za-z0-9_-]{3,128})")
 
@@ -78,6 +77,7 @@ async def watch_targets(app: Client, http: aiohttp.ClientSession):
     data = await worker_request(http, "GET", "/api/channels/targets")
     targets = data.get("channels", [])
     first_scan_limit = max(1, min(int(data.get("first_scan_limit") or 20), 200))
+    max_catchup = max(200, min(int(os.environ.get("MAX_CATCHUP_POSTS", "2000")), 5000))
     if not targets:
         return
 
@@ -85,33 +85,39 @@ async def watch_targets(app: Client, http: aiohttp.ClientSession):
         chat_id = int(ch["chat_id"])
         last_seen = int(ch.get("last_seen_msg_id") or 0)
         newest_seen = last_seen
-        scan_limit = first_scan_limit if last_seen == 0 else max(MAX_POSTS_PER_CHANNEL, 200)
+        is_first_scan = last_seen == 0
+        scan_limit = first_scan_limit if is_first_scan else max_catchup
         seen_params = set()
         batch_items = []
+        scanned = 0
 
         async for msg in app.get_chat_history(chat_id, limit=scan_limit):
-            if msg.id <= last_seen:
+            scanned += 1
+            if not is_first_scan and msg.id <= last_seen:
                 break
             if msg.id > newest_seen:
                 newest_seen = msg.id
 
+            post_date = msg.date.isoformat() if getattr(msg, "date", None) else ""
             for item in extract_links(msg):
                 if item["param"] in seen_params:
                     continue
                 seen_params.add(item["param"])
                 batch_items.append({
                     "source_message_id": msg.id,
+                    "source_post_date": post_date,
                     "source_param": item["param"],
                     "source_url": item["url"],
                     "source_origin": "watcher_auto",
                 })
 
-        if batch_items:
+        for i in range(0, len(batch_items), 200):
+            chunk = batch_items[i:i + 200]
             await worker_request(http, "POST", "/api/ingest/watcher-batch", {
                 "source_channel_id": str(chat_id),
                 "source_channel_name": ch.get("name", str(chat_id)),
                 "source_channel_username": ch.get("username", ""),
-                "items": batch_items,
+                "items": chunk,
             })
 
         if newest_seen > last_seen:
@@ -119,6 +125,7 @@ async def watch_targets(app: Client, http: aiohttp.ClientSession):
                 "chat_id": str(chat_id),
                 "last_seen_msg_id": newest_seen,
             })
+        print(f"[watch] {ch.get('name', chat_id)}: scanned={scanned} links={len(batch_items)} last_seen={last_seen}->{newest_seen}")
 
 
 async def main():
