@@ -163,7 +163,10 @@ async def watch_targets(app: Client, http: aiohttp.ClientSession):
 
     if status_batch:
         try:
-            await worker_request(http, "POST", "/api/channels/scan-status", {"results": status_batch})
+            await worker_request(http, "POST", "/api/channels/scan-status", {
+                "watcher_version": "3.5",
+                "results": status_batch,
+            })
         except Exception:
             for item in status_batch:
                 if item["last_seen_msg_id"]:
