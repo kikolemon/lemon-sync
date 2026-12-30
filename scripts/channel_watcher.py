@@ -191,16 +191,52 @@ async def sync_dialogs(app: Client, http: aiohttp.ClientSession):
         await worker_request(http, "POST", "/api/channels/sync", {"channels": channels})
 
 
+def _is_d1_quota_error(exc: Exception) -> bool:
+    txt = str(exc).lower()
+    return ("d1_error" in txt) or ("exceeded" in txt and "limit" in txt) or ("429" in txt and "quota" in txt)
+
+
+async def _save_channel_status(
+    http: aiohttp.ClientSession,
+    row: dict[str, Any],
+    include_version: bool,
+):
+    payload: dict[str, Any] = {"results": [row]}
+    if include_version:
+        payload["watcher_version"] = "3.7"
+    try:
+        await worker_request(http, "POST", "/api/channels/scan-status", payload)
+    except Exception as exc:
+        if _is_d1_quota_error(exc):
+            raise
+        if row.get("last_seen_msg_id"):
+            try:
+                await worker_request(http, "POST", "/api/channels/checkpoint", {
+                    "chat_id": row["chat_id"],
+                    "last_seen_msg_id": row["last_seen_msg_id"],
+                })
+            except Exception as cp_exc:
+                if _is_d1_quota_error(cp_exc):
+                    raise
+
+
 async def watch_targets(app: Client, http: aiohttp.ClientSession):
     data = await worker_request(http, "GET", "/api/channels/targets")
     targets = data.get("channels", [])
     first_scan_limit = max(1, min(int(data.get("first_scan_limit") or 20), 200))
-    max_catchup = max(200, min(int(os.environ.get("MAX_CATCHUP_POSTS", "2000")), 5000))
+    max_catchup = max(50, min(int(os.environ.get("MAX_CATCHUP_POSTS", "250")), 1000))
+    max_runtime_sec = max(120, min(int(os.environ.get("WATCH_MAX_SECONDS", "480")), 780))
     if not targets:
         return
 
-    status_batch = []
+    started_at = time.monotonic()
+    sent_version = False
+
     for idx, ch in enumerate(targets):
+        if time.monotonic() - started_at >= max_runtime_sec:
+            print(f"[watch] soft budget ({max_runtime_sec}s) reached at channel {idx + 1}/{len(targets)}; remaining channels continue next run")
+            break
+
         chat_id = int(ch["chat_id"])
         last_seen = int(ch.get("last_seen_msg_id") or 0)
         newest_seen = last_seen
@@ -244,7 +280,7 @@ async def watch_targets(app: Client, http: aiohttp.ClientSession):
                     break
                 except FloodWait as fw:
                     wait_s = int(getattr(fw, "value", 10) or 10)
-                    if wait_s <= 90 and attempt == 0:
+                    if wait_s <= 45 and attempt == 0 and (time.monotonic() - started_at + wait_s + 2) < max_runtime_sec:
                         print(f"[floodwait] {ch.get('name', chat_id)}: sleeping {wait_s + 2}s")
                         await asyncio.sleep(wait_s + 2)
                         continue
@@ -263,35 +299,29 @@ async def watch_targets(app: Client, http: aiohttp.ClientSession):
                         "items": chunk,
                     })
         except Exception as exc:
+            if _is_d1_quota_error(exc):
+                print(f"[quota] D1 limit hit; stopping cleanly at {ch.get('name', chat_id)}: {str(exc)[:180]}")
+                break
             err_msg = str(exc)[:180]
             newest_seen = last_seen
             print(f"[warn] {ch.get('name', chat_id)} skipped: {err_msg}")
 
-        status_batch.append({
+        row = {
             "chat_id": str(chat_id),
             "last_seen_msg_id": newest_seen if newest_seen > last_seen else 0,
             "last_scan_at": scanned_at,
             "last_error": err_msg,
             "last_found_count": len(batch_items),
-        })
-        print(f"[watch] {ch.get('name', chat_id)}: scanned={scanned} links={len(batch_items)} last_seen={last_seen}->{newest_seen}{' err=' + err_msg if err_msg else ''}")
-
-    if status_batch:
+        }
         try:
-            await worker_request(http, "POST", "/api/channels/scan-status", {
-                "watcher_version": "3.6",
-                "results": status_batch,
-            })
-        except Exception:
-            for item in status_batch:
-                if item["last_seen_msg_id"]:
-                    try:
-                        await worker_request(http, "POST", "/api/channels/checkpoint", {
-                            "chat_id": item["chat_id"],
-                            "last_seen_msg_id": item["last_seen_msg_id"],
-                        })
-                    except Exception:
-                        pass
+            await _save_channel_status(http, row, include_version=(not sent_version))
+            sent_version = True
+        except Exception as exc:
+            if _is_d1_quota_error(exc):
+                print(f"[quota] D1 limit hit saving checkpoint; stopping cleanly: {str(exc)[:180]}")
+                break
+
+        print(f"[watch] {ch.get('name', chat_id)}: scanned={scanned} links={len(batch_items)} last_seen={last_seen}->{newest_seen}{' err=' + err_msg if err_msg else ''}")
 
 
 async def main():
