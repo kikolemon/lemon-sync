@@ -4,7 +4,7 @@ import re
 import time
 from typing import Any
 import aiohttp
-from hydrogram import Client
+from hydrogram import Client, raw
 from hydrogram.errors import FloodWait
 
 WORKER_BASE_URL = os.environ["WORKER_BASE_URL"].rstrip("/")
@@ -59,21 +59,136 @@ async def worker_request(http: aiohttp.ClientSession, method: str, path: str, bo
         return await res.json()
 
 
+def _peer_key(peer) -> tuple[str, int] | None:
+    if isinstance(peer, raw.types.PeerChannel):
+        return ("channel", peer.channel_id)
+    if isinstance(peer, raw.types.PeerChat):
+        return ("chat", peer.chat_id)
+    if isinstance(peer, raw.types.PeerUser):
+        return ("user", peer.user_id)
+    return None
+
+
+def _to_input_peer(peer, chats_by_id: dict[int, Any], users_by_id: dict[int, Any]):
+    if isinstance(peer, raw.types.PeerChannel):
+        ch = chats_by_id.get(peer.channel_id)
+        access_hash = getattr(ch, "access_hash", None) if ch is not None else None
+        if access_hash is not None:
+            return raw.types.InputPeerChannel(channel_id=peer.channel_id, access_hash=access_hash)
+        return None
+    if isinstance(peer, raw.types.PeerChat):
+        return raw.types.InputPeerChat(chat_id=peer.chat_id)
+    if isinstance(peer, raw.types.PeerUser):
+        u = users_by_id.get(peer.user_id)
+        access_hash = getattr(u, "access_hash", None) if u is not None else None
+        if access_hash is not None:
+            return raw.types.InputPeerUser(user_id=peer.user_id, access_hash=access_hash)
+        return None
+    return None
+
+
 async def sync_dialogs(app: Client, http: aiohttp.ClientSession):
-    channels = []
-    async for dialog in app.get_dialogs(limit=250):
-        chat = dialog.chat
-        if str(chat.type) not in ("ChatType.CHANNEL", "ChatType.SUPERGROUP", "channel", "supergroup"):
-            continue
-        channels.append({
-            "chat_id": str(chat.id),
-            "name": chat.title or str(chat.id),
-            "username": f"@{chat.username}" if getattr(chat, "username", None) else "",
-            "is_admin": bool(getattr(chat, "is_creator", False)),
-            "member_count": int(getattr(chat, "members_count", 0) or 0),
-            "photo_url": "",
-        })
-    await worker_request(http, "POST", "/api/channels/sync", {"channels": channels})
+    seen: dict[str, dict[str, Any]] = {}
+    offset_date = 0
+    offset_id = 0
+    offset_peer = raw.types.InputPeerEmpty()
+    skipped_forbidden = 0
+
+    for _page in range(3):
+        res = None
+        for attempt in range(2):
+            try:
+                res = await app.invoke(
+                    raw.functions.messages.GetDialogs(
+                        offset_date=offset_date,
+                        offset_id=offset_id,
+                        offset_peer=offset_peer,
+                        limit=100,
+                        hash=0,
+                    )
+                )
+                break
+            except FloodWait as fw:
+                wait_s = int(getattr(fw, "value", 10) or 10)
+                if wait_s <= 30 and attempt == 0:
+                    print(f"[floodwait] sync_dialogs: sleeping {wait_s + 2}s")
+                    await asyncio.sleep(wait_s + 2)
+                    continue
+                print(f"[warn] sync_dialogs FloodWait {wait_s}s; keeping {len(seen)} channels")
+                res = None
+                break
+
+        if res is None:
+            break
+
+        dialogs = list(getattr(res, "dialogs", None) or [])
+        chats = list(getattr(res, "chats", None) or [])
+        users = list(getattr(res, "users", None) or [])
+        messages = list(getattr(res, "messages", None) or [])
+
+        chats_by_id = {}
+        for c in chats:
+            cid = getattr(c, "id", None)
+            if cid is not None:
+                chats_by_id[cid] = c
+            if isinstance(c, (raw.types.ChannelForbidden, raw.types.ChatForbidden)):
+                skipped_forbidden += 1
+                continue
+            if not isinstance(c, raw.types.Channel):
+                continue
+            if getattr(c, "left", False):
+                continue
+            chat_id = str(int(f"-100{c.id}"))
+            if chat_id in seen:
+                continue
+            username = getattr(c, "username", None) or ""
+            seen[chat_id] = {
+                "chat_id": chat_id,
+                "name": getattr(c, "title", None) or chat_id,
+                "username": f"@{username}" if username else "",
+                "is_admin": bool(getattr(c, "creator", False)),
+                "member_count": int(getattr(c, "participants_count", 0) or 0),
+                "photo_url": "",
+            }
+
+        if len(dialogs) < 100:
+            break
+
+        users_by_id = {u.id: u for u in users if getattr(u, "id", None) is not None}
+        msg_dates_by_peer: dict[tuple[tuple[str, int], int], int] = {}
+        for m in messages:
+            m_peer = _peer_key(getattr(m, "peer_id", None))
+            m_id = getattr(m, "id", None)
+            m_date = int(getattr(m, "date", 0) or 0)
+            if m_peer is not None and m_id is not None and m_date:
+                msg_dates_by_peer[(m_peer, m_id)] = m_date
+
+        next_peer = None
+        next_id = offset_id
+        next_date = offset_date
+        for d in reversed(dialogs):
+            d_peer = getattr(d, "peer", None)
+            inp = _to_input_peer(d_peer, chats_by_id, users_by_id)
+            if inp is None:
+                continue
+            top_id = int(getattr(d, "top_message", 0) or 0)
+            pk = _peer_key(d_peer)
+            top_date = msg_dates_by_peer.get((pk, top_id), 0) if pk is not None else 0
+            next_peer = inp
+            next_id = top_id
+            next_date = top_date
+            break
+
+        if next_peer is None or (next_date == offset_date and next_id == offset_id):
+            break
+        offset_peer = next_peer
+        offset_id = next_id
+        offset_date = next_date
+
+    channels = list(seen.values())
+    print(f"[sync] channels={len(channels)} skipped_forbidden={skipped_forbidden}")
+    if channels:
+        await worker_request(http, "POST", "/api/channels/sync", {"channels": channels})
 
 
 async def watch_targets(app: Client, http: aiohttp.ClientSession):
@@ -164,7 +279,7 @@ async def watch_targets(app: Client, http: aiohttp.ClientSession):
     if status_batch:
         try:
             await worker_request(http, "POST", "/api/channels/scan-status", {
-                "watcher_version": "3.5",
+                "watcher_version": "3.6",
                 "results": status_batch,
             })
         except Exception:
@@ -192,7 +307,10 @@ async def main():
     try:
         async with aiohttp.ClientSession() as http:
             if SYNC_CHANNELS:
-                await sync_dialogs(app, http)
+                try:
+                    await sync_dialogs(app, http)
+                except Exception as exc:
+                    print(f"[warn] sync_dialogs skipped: {str(exc)[:180]}")
             await watch_targets(app, http)
     finally:
         await app.stop()
